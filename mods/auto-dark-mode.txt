@@ -1,0 +1,658 @@
+/*
+# name: Auto Dark Mode
+# author: ACL0815
+# github: https://github.com/ACL0815
+# description: Switch Windows and apps with one tray click, at set times or at sunrise and sunset.
+# Copy this file to %APPDATA%\WinRust\mods\. In Alt+Space open Auto Dark Mode and save.
+# Left-click the sun or moon to switch, right-click for settings. Ctrl+click pins it in WinRust.
+# WinRust reads the three lines below. Windows PowerShell compiles the C# in this same file
+# in memory. No download, elevation, scheduled task or change to the PowerShell policy.
+# Writes only the selected HKCU theme values, settings XML and a local restore record.
+# Remove while running, or click Restore first. Settings are kept for reuse.
+startup Auto Dark Mode = "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -WindowStyle Hidden -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:APPDATA+'\WinRust\mods\auto-dark-mode.txt')) -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,System.Xml,System.Drawing,System.Windows.Forms; [WinRustDarkMode]::Run('start')"
+command Auto Dark Mode = "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -WindowStyle Hidden -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:APPDATA+'\WinRust\mods\auto-dark-mode.txt')) -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,System.Xml,System.Drawing,System.Windows.Forms; [WinRustDarkMode]::Run('settings')"
+hotkey Ctrl+Alt+Shift+D = "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -WindowStyle Hidden -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:APPDATA+'\WinRust\mods\auto-dark-mode.txt')) -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,System.Xml,System.Drawing,System.Windows.Forms; [WinRustDarkMode]::Run('toggle')"
+*/
+
+using System;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Threading;
+using System.Xml;
+using System.Xml.Serialization;
+using Microsoft.Win32;
+using Draw = System.Drawing;
+using Forms = System.Windows.Forms;
+
+public sealed class WinRustDarkMode {
+    static readonly string Folder = Path.Combine(Environment.GetEnvironmentVariable("APPDATA"), @"WinRust\mods");
+    static readonly string Mod = Path.Combine(Folder, "auto-dark-mode.txt");
+    static readonly string Settings = Path.Combine(Folder, @"settings\auto-dark-mode.xml");
+    static readonly string Undo = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), @"WinRust\auto-dark-mode.undo.xml");
+    const string Personalize = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    const string Apps = "AppsUseLightTheme", SystemBar = "SystemUsesLightTheme";
+    const string Instance = @"Local\WinRust.AutoDarkMode";
+    static readonly bool German = UseGerman();
+
+    static bool UseGerman() {
+        try {
+            var path = Path.Combine(Environment.GetEnvironmentVariable("ProgramData"), @"WinRust\lang.txt");
+            var lang = File.ReadAllText(path).Trim();
+            if (lang.Length > 0) return lang.StartsWith("de", StringComparison.OrdinalIgnoreCase);
+        } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "de";
+    }
+
+    static string T(string en, string de) { return German ? de : en; }
+
+    public class Plan {
+        public bool Enabled, Solar, Battery;
+        public bool ChangeApps = true, ChangeSystem = true, Defer = true;
+        public int Light = 420, Dark = 1140;
+        public double Latitude, Longitude;
+        public long PauseUntilUtc;
+
+        public Plan Copy() { return (Plan)MemberwiseClone(); }
+
+        public void Validate() {
+            if (!ChangeApps && !ChangeSystem) throw new FormatException(T("Select Apps or Windows.", "Wähle Apps oder Windows aus."));
+            if (Light < 0 || Light >= 1440 || Dark < 0 || Dark >= 1440 || Light == Dark)
+                throw new FormatException(T("Enter two different times.", "Gib zwei unterschiedliche Uhrzeiten ein."));
+            if (!(Math.Abs(Latitude) <= 90 && Math.Abs(Longitude) <= 180))
+                throw new FormatException(T("Latitude −90 to 90, longitude −180 to 180.", "Breite von −90 bis 90, Länge von −180 bis 180."));
+            if (PauseUntilUtc < 0 || PauseUntilUtc > DateTime.MaxValue.Ticks) throw new FormatException(T("Invalid pause.", "Ungültige Pause."));
+        }
+    }
+
+    // Convert each civil time separately. Skip a spring gap, use the first occurrence in autumn.
+    static DateTime LocalEvent(DateTime date, int minutes, TimeZoneInfo zone) {
+        var time = DateTime.SpecifyKind(date.AddMinutes(minutes), DateTimeKind.Unspecified);
+        while (zone.IsInvalidTime(time)) time = time.AddMinutes(1);
+        if (!zone.IsAmbiguousTime(time)) return TimeZoneInfo.ConvertTimeToUtc(time, zone);
+        var offsets = zone.GetAmbiguousTimeOffsets(time);
+        return new DateTimeOffset(time, offsets[0] > offsets[1] ? offsets[0] : offsets[1]).UtcDateTime;
+    }
+
+    // NOAA fractional-year approximation, east positive. Events stay in UTC even across midnight.
+    // https://gml.noaa.gov/grad/solcalc/solareqns.PDF
+    static bool Sun(Plan p, DateTime date, out DateTime rise, out DateTime set) {
+        double rad = Math.PI / 180, lat = p.Latitude * rad;
+        double g = 2 * Math.PI * (date.DayOfYear - 1) / (DateTime.IsLeapYear(date.Year) ? 366 : 365);
+        double eq = 229.18 * (0.000075 + 0.001868 * Math.Cos(g) - 0.032077 * Math.Sin(g)
+            - 0.014615 * Math.Cos(2*g) - 0.040849 * Math.Sin(2*g));
+        double dec = 0.006918 - 0.399912 * Math.Cos(g) + 0.070257 * Math.Sin(g)
+            - 0.006758 * Math.Cos(2*g) + 0.000907 * Math.Sin(2*g)
+            - 0.002697 * Math.Cos(3*g) + 0.00148 * Math.Sin(3*g);
+        double x = Math.Cos(90.833 * rad) / (Math.Cos(lat) * Math.Cos(dec)) - Math.Tan(lat) * Math.Tan(dec);
+        rise = set = date;
+        if (Math.Abs(x) >= 1) return false;
+        double noon = 720 - 4 * p.Longitude - eq, delta = 4 * Math.Acos(x) / rad;
+        rise = date.AddMinutes(Math.Round(noon - delta));
+        set = date.AddMinutes(Math.Round(noon + delta));
+        return rise < set;
+    }
+
+    public class Schedule {
+        public bool Light, Fallback;
+        public DateTime Next = DateTime.MaxValue;
+        DateTime previous = DateTime.MinValue;
+        void Consider(DateTime when, DateTime now, bool light) {
+            if (when <= now) {
+                if (when > previous) { previous = when; Light = light; }
+            } else if (when < Next) Next = when;
+        }
+        public Schedule(Plan p, DateTime utc, TimeZoneInfo zone) {
+            p.Validate();
+            var today = TimeZoneInfo.ConvertTimeFromUtc(utc, zone).Date;
+            if (p.Solar) {
+                for (int i = -2; i <= 2; i++) {
+                    DateTime rise, set;
+                    if (!Sun(p, utc.Date.AddDays(i), out rise, out set)) continue;
+                    Consider(rise, utc, true);
+                    Consider(set, utc, false);
+                }
+                if (previous != DateTime.MinValue && Next != DateTime.MaxValue) return;
+                // Polar day/night: use the user's fixed times until both events are available.
+                Fallback = true;
+                previous = DateTime.MinValue;
+                Next = DateTime.MaxValue;
+            }
+            for (int i = -1; i <= 1; i++) {
+                Consider(LocalEvent(today.AddDays(i), p.Light, zone), utc, true);
+                Consider(LocalEvent(today.AddDays(i), p.Dark, zone), utc, false);
+            }
+        }
+    }
+
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr wp, string lp, uint flags, uint ms, IntPtr result);
+
+    Plan plan = new Plan();
+    bool? applied;
+    string error;
+    Window window;
+    readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+    Forms.NotifyIcon tray;
+    Draw.Icon sun, moon;
+    readonly System.Diagnostics.Stopwatch clicks = new System.Diagnostics.Stopwatch();
+
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+
+    static Draw.Icon Icon(bool light) {
+        using (var image = new Draw.Bitmap(32, 32))
+        using (var g = Draw.Graphics.FromImage(image)) {
+            g.SmoothingMode = Draw.Drawing2D.SmoothingMode.AntiAlias;
+            if (light) {
+                using (var rays = new Draw.Pen(Draw.Color.DarkOrange, 3)) {
+                    g.TranslateTransform(16, 16);
+                    for (int i = 0; i < 8; i++) { g.DrawLine(rays, 0, -15, 0, -11); g.RotateTransform(45); }
+                    g.ResetTransform();
+                }
+                g.FillEllipse(Draw.Brushes.DarkOrange, 6, 6, 20, 20);
+                g.FillEllipse(Draw.Brushes.Gold, 8, 8, 16, 16);
+            } else {
+                using (var arc = new Draw.Drawing2D.GraphicsPath()) {
+                    arc.AddArc(2, 2, 28, 28, 0, 270);
+                    arc.AddBezier(16, 2, 12, 13, 19, 20, 30, 16);
+                    g.FillPath(Draw.Brushes.LightSkyBlue, arc);
+                    g.DrawPath(Draw.Pens.RoyalBlue, arc);
+                }
+                g.FillEllipse(Draw.Brushes.CornflowerBlue, 21, 4, 6, 6);
+            }
+            IntPtr handle = image.GetHicon();
+            try { return (Draw.Icon)Draw.Icon.FromHandle(handle).Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
+
+    void TrayClick(object sender, Forms.MouseEventArgs e) {
+        if (e.Button == Forms.MouseButtons.Right) Open();
+        if (e.Button != Forms.MouseButtons.Left) return;
+        // WinRust can send two button-up messages before its double-click message.
+        if (clicks.IsRunning && clicks.ElapsedMilliseconds < Forms.SystemInformation.DoubleClickTime) return;
+        clicks.Restart();
+        Toggle();
+    }
+
+    static bool IsLight(string key) {
+        return !0.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\" + Personalize, key, 1));
+    }
+
+    static TData ReadXml<TData>(string path) where TData : new() {
+        try {
+            using (var file = File.OpenRead(path))
+            using (var reader = XmlReader.Create(file, new XmlReaderSettings { MaxCharactersInDocument = 16384 }))
+                return (TData)new XmlSerializer(typeof(TData)).Deserialize(reader);
+        } catch (FileNotFoundException) { return new TData(); }
+          catch (DirectoryNotFoundException) { return new TData(); }
+    }
+
+    static void WriteXml<TData>(string path, TData data) {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            using (var file = File.Create(tmp)) new XmlSerializer(typeof(TData)).Serialize(file, data);
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        } finally { File.Delete(tmp); }
+    }
+
+    // Only remember values that we actually change. A missing value is different from light.
+    public class Change {
+        public int? Before;
+        public int Last = -1;
+
+        public static Change Record(Change prior, object current, int value) {
+            if (current != null && !0.Equals(current) && !1.Equals(current))
+                throw new InvalidDataException(T("Unexpected theme value.", "Unerwarteter Designwert."));
+            if (prior != null && prior.Last.Equals(current)) return new Change { Before = prior.Before, Last = value };
+            return new Change { Before = (int?)current, Last = value };
+        }
+
+        public bool Restore(RegistryKey key, string name) {
+            if (Last < 0 || Last > 1 || Before < 0 || Before > 1) throw new InvalidDataException();
+            if (!Last.Equals(key.GetValue(name))) return false; // Keep a later user change.
+            if (Before.HasValue) key.SetValue(name, Before.Value, RegistryValueKind.DWord);
+            else key.DeleteValue(name, false);
+            return true;
+        }
+    }
+    public class Backup { public Change Apps, SystemBar; }
+
+    static void NotifyWindows() {
+        SendMessageTimeout(new IntPtr(0xffff), 0x1a, UIntPtr.Zero, "ImmersiveColorSet", 2, 200, IntPtr.Zero);
+    }
+
+    static void Apply(Plan p, bool light) {
+        int value = light ? 1 : 0;
+        using (var key = Registry.CurrentUser.CreateSubKey(Personalize)) {
+            object a = key.GetValue(Apps), s = key.GetValue(SystemBar);
+            bool apps = p.ChangeApps && !value.Equals(a);
+            bool system = p.ChangeSystem && !value.Equals(s);
+            if (!apps && !system) return;
+            var old = ReadXml<Backup>(Undo);
+            var next = new Backup {
+                Apps = apps ? Change.Record(old.Apps, a, value) : old.Apps,
+                SystemBar = system ? Change.Record(old.SystemBar, s, value) : old.SystemBar
+            };
+            WriteXml(Undo, next);
+            try {
+                if (apps) key.SetValue(Apps, value, RegistryValueKind.DWord);
+                if (system) key.SetValue(SystemBar, value, RegistryValueKind.DWord);
+            } catch {
+                if (apps) new Change { Before = (int?)a, Last = value }.Restore(key, Apps);
+                WriteXml(Undo, old);
+                throw;
+            }
+        }
+        ThreadPool.QueueUserWorkItem(delegate { NotifyWindows(); });
+    }
+
+    static void Restore() {
+        var saved = ReadXml<Backup>(Undo);
+        if (saved.Apps == null && saved.SystemBar == null) return;
+        bool changed = false;
+        using (var key = Registry.CurrentUser.OpenSubKey(Personalize, true)) {
+            if (key != null) {
+                if (saved.Apps != null) changed |= saved.Apps.Restore(key, Apps);
+                if (saved.SystemBar != null) changed |= saved.SystemBar.Restore(key, SystemBar);
+            }
+        }
+        if (changed) NotifyWindows();
+        File.Delete(Undo);
+    }
+
+    // WinRust removes a command mod by deleting its file. Access errors are not removal.
+    bool Installed() {
+        try { File.GetAttributes(Mod); return true; }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        try { Restore(); }
+        finally {
+            // Even if the backup cannot be read, never leave a removed mod running.
+            if (window != null) window.Close();
+            dispatcher.InvokeShutdown();
+        }
+        return false;
+    }
+
+    void Save(Plan next) {
+        next.Validate();
+        WriteXml(Settings, next);
+        plan = next;
+        applied = null;
+        error = null;
+    }
+
+    void Load() {
+        try {
+            var saved = ReadXml<Plan>(Settings);
+            saved.Validate();
+            plan = saved;
+        } catch (Exception) { error = T("Invalid settings. Save again.", "Einstellungen fehlerhaft. Bitte neu speichern."); }
+    }
+
+    static string Clock(DateTime utc) { return utc.ToLocalTime().ToString("HH:mm"); }
+    static string TimeField(int minutes) { return string.Format("{0:00}:{1:00}", minutes / 60, minutes % 60); }
+    static int ReadTime(string text) {
+        DateTime value;
+        if (!DateTime.TryParseExact(text.Trim(), "H:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out value))
+            throw new FormatException(T("Use HH:mm, for example 07:30.", "Nutze das Format HH:mm, zum Beispiel 07:30."));
+        return value.Hour * 60 + value.Minute;
+    }
+    static double Coordinate(string text) {
+        double value;
+        if (!double.TryParse(text.Trim().Replace(',', '.'), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                             CultureInfo.InvariantCulture, out value))
+            throw new FormatException(T("Enter both coordinates in decimal degrees.", "Gib beide Koordinaten in Dezimalgrad ein."));
+        return value;
+    }
+
+    string Sync(DateTime now) {
+        if (!plan.Enabled) return File.Exists(Settings) ? T("Schedule off", "Automatik aus") : T("Save to start", "Start mit „Speichern“");
+        if (plan.PauseUntilUtc > now.Ticks)
+            return T("Paused until ", "Pausiert bis ") + Clock(new DateTime(plan.PauseUntilUtc, DateTimeKind.Utc)) + T("", " Uhr");
+        var schedule = new Schedule(plan, now, TimeZoneInfo.Local);
+        bool battery = plan.Battery && SystemParameters.PowerLineStatus == PowerLineStatus.Offline;
+        bool want = schedule.Light && !battery;
+        if (SystemParameters.HighContrast) { applied = null; return T("High contrast on", "Kontrastmodus aktiv"); }
+        if (applied != want) {
+            int state;
+            if (plan.Defer && SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4)
+                return T("Waiting for full screen to end", "Wartet auf Ende des Vollbilds");
+            Apply(plan, want);
+            applied = want; // Leave external changes alone between scheduled transitions.
+        }
+        if (battery) return T("Dark on battery", "Dunkel im Akkubetrieb");
+        string next = schedule.Fallback ? T("Fallback", "Ersatzzeit") : schedule.Light ? T("Dark", "Dunkel") : T("Light", "Hell");
+        return next + T(" at ", " ab ") + Clock(schedule.Next) + T("", " Uhr");
+    }
+
+    void Palette(bool light) {
+        if (object.Equals(window.Tag, light)) return;
+        window.Tag = light;
+        var brush = new System.Windows.Media.BrushConverter();
+        Action<string, string, string> color = (key, day, night) =>
+            window.Resources[key] = brush.ConvertFromString(light ? day : night);
+        color("Page", "#F5F6FA", "#101522");
+        color("Card", "#FFFFFF", "#1C2435");
+        color("Ink", "#203451", "#F0F4FF");
+        color("Muted", "#526581", "#B7C5DE");
+        color("Stroke", "#D9DFEA", "#39455E");
+        color("Inset", "#ECF0F7", "#101827");
+        color("Accent", "#315ABE", "#A5C2FF");
+    }
+
+    bool Refresh() {
+        try {
+            if (!Installed()) return false;
+            string status = Sync(DateTime.UtcNow);
+            bool light = IsLight(plan.ChangeApps ? Apps : SystemBar);
+            if (tray != null) {
+                var icon = light ? sun : moon;
+                if (tray.Icon != icon) tray.Icon = icon;
+                tray.Text = "Auto Dark Mode · " + (light ? T("Go dark", "Zu Dunkel") : T("Go light", "Zu Hell"))
+                    + T(" · Right-click for settings", " · Rechtsklick: Einstellungen");
+                tray.Visible = true;
+            }
+            if (window == null) return true;
+            Palette(light);
+            Find<TextBlock>("Current").Text = light ? T("Light theme", "Helles Design") : T("Dark theme", "Dunkles Design");
+            Find<TextBlock>("Status").Text = error ?? status;
+            Find<FrameworkElement>("Day").Visibility = light ? Visibility.Visible : Visibility.Hidden;
+            Find<FrameworkElement>("Night").Visibility = light ? Visibility.Hidden : Visibility.Visible;
+            Find<Button>("Pause").IsEnabled = plan.Enabled;
+            Find<Button>("Pause").Content = plan.PauseUntilUtc > DateTime.UtcNow.Ticks ? T("Resume", "Fortsetzen") : T("Pause for 1 hour", "1 Std. pausieren");
+            Find<Button>("Restore").IsEnabled = File.Exists(Undo) || plan.Enabled;
+            return true;
+        } catch (Exception ex) { Report(ex); return false; }
+    }
+
+    void Report(Exception ex) {
+        if (window != null) Find<TextBlock>("Hint").Text = ex.Message;
+        else error = T("Switch failed. Check settings.", "Wechsel fehlgeschlagen. Bitte Einstellungen prüfen.");
+    }
+
+    void Toggle() {
+        try {
+            if (!Installed() || SystemParameters.HighContrast) return;
+            bool light = !IsLight(plan.ChangeApps ? Apps : SystemBar);
+            var previous = plan;
+            if (plan.Enabled) {
+                var next = plan.Copy();
+                long boundary = new Schedule(plan, DateTime.UtcNow, TimeZoneInfo.Local).Next.Ticks;
+                next.PauseUntilUtc = Math.Max(plan.PauseUntilUtc, boundary);
+                Save(next);
+            }
+            try { Apply(plan, light); }
+            catch {
+                if (plan != previous) Save(previous);
+                throw;
+            }
+            Refresh();
+        } catch (Exception ex) { Report(ex); }
+    }
+
+    // Every request, including a second invocation from the search card, is serialized on one STA.
+    public static void Run(string action) {
+        using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, Instance + ".Settings"))
+        using (var flip = new EventWaitHandle(false, EventResetMode.AutoReset, Instance + ".Toggle"))
+        using (var owner = new Mutex(false, Instance)) {
+            if (action == "settings") show.Set();
+            if (action == "toggle") flip.Set();
+            try { if (!owner.WaitOne(0)) return; } catch (AbandonedMutexException) { }
+            try {
+                var app = new WinRustDarkMode();
+                app.Load();
+                var open = app.Listen(show, app.Open);
+                var change = app.Listen(flip, app.Toggle);
+                using (app.sun = Icon(true))
+                using (app.moon = Icon(false))
+                using (app.tray = new Forms.NotifyIcon()) {
+                    app.tray.MouseUp += app.TrayClick;
+                    var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+                    timer.Tick += delegate { TimeZoneInfo.ClearCachedData(); app.Refresh(); };
+                    timer.Start();
+                    if (action != "toggle") app.Refresh();
+                    if (!app.dispatcher.HasShutdownStarted) Dispatcher.Run();
+                    timer.Stop();
+                }
+                open.Unregister(null);
+                change.Unregister(null);
+            } finally { owner.ReleaseMutex(); }
+        }
+    }
+
+    RegisteredWaitHandle Listen(WaitHandle signal, Action action) {
+        return ThreadPool.RegisterWaitForSingleObject(signal, delegate {
+            dispatcher.BeginInvoke(action);
+        }, null, Timeout.Infinite, false);
+    }
+
+    T Find<T>(string name) where T : class { return (T)window.FindName(name); }
+    TextBox Field(string name) { return Find<TextBox>(name); }
+    CheckBox Check(string name) { return Find<CheckBox>(name); }
+    bool Solar { get { return Find<RadioButton>("Solar").IsChecked == true; } }
+
+    Plan ReadFields() {
+        var p = plan.Copy();
+        p.Enabled = Check("Enable").IsChecked == true;
+        p.ChangeApps = Check("Apps").IsChecked == true;
+        p.ChangeSystem = Check("SystemBar").IsChecked == true;
+        p.Battery = Check("Battery").IsChecked == true;
+        p.Defer = Check("Defer").IsChecked == true;
+        p.Solar = Solar;
+        if (p.Solar) {
+            p.Latitude = Coordinate(Field("Latitude").Text);
+            p.Longitude = Coordinate(Field("Longitude").Text);
+        } else {
+            p.Light = ReadTime(Field("Light").Text);
+            p.Dark = ReadTime(Field("Dark").Text);
+        }
+        if (!p.Enabled) p.PauseUntilUtc = 0;
+        p.Validate();
+        return p;
+    }
+
+    void Preview() {
+        Find<FrameworkElement>("Times").Visibility = Solar ? Visibility.Collapsed : Visibility.Visible;
+        Find<FrameworkElement>("Location").Visibility = Solar ? Visibility.Visible : Visibility.Collapsed;
+        var hint = Find<TextBlock>("Hint");
+        try {
+            var p = ReadFields();
+            var s = new Schedule(p, DateTime.UtcNow, TimeZoneInfo.Local);
+            if (!p.Enabled) hint.Text = T("Saving will turn off the schedule.", "Beim Speichern wird die Automatik ausgeschaltet.");
+            else if (s.Fallback) hint.Text = T("No sunrise or sunset. Using fixed times.", "Kein Sonnenwechsel. Es gelten die festen Uhrzeiten.");
+            else if (p.Solar) hint.Text = T("Calculated locally · ", "Lokal berechnet · ") + (s.Light ? T("Dark", "Dunkel") : T("Light", "Hell"))
+                + T(" around ", " ab ca. ") + Clock(s.Next) + T("", " Uhr");
+            else hint.Text = T("Light at ", "Hell ab ") + TimeField(p.Light) + T("  ·  Dark at ", " Uhr  ·  Dunkel ab ") + TimeField(p.Dark) + T("", " Uhr");
+        } catch (FormatException e) { hint.Text = e.Message; }
+    }
+
+    void Open() {
+        if (window != null) { window.WindowState = WindowState.Normal; window.Activate(); return; }
+        window = (Window)XamlReader.Parse(Layout);
+        window.MaxHeight = SystemParameters.WorkArea.Height;
+        Check("Enable").IsChecked = plan.Enabled || !File.Exists(Settings);
+        Check("Apps").IsChecked = plan.ChangeApps;
+        Check("SystemBar").IsChecked = plan.ChangeSystem;
+        Check("Battery").IsChecked = plan.Battery;
+        Check("Defer").IsChecked = plan.Defer;
+        Field("Light").Text = TimeField(plan.Light);
+        Field("Dark").Text = TimeField(plan.Dark);
+        if (plan.Solar || plan.Latitude != 0 || plan.Longitude != 0) {
+            Field("Latitude").Text = plan.Latitude.ToString();
+            Field("Longitude").Text = plan.Longitude.ToString();
+        }
+        Find<RadioButton>(plan.Solar ? "Solar" : "Fixed").IsChecked = true;
+        foreach (string name in new[] { "Light", "Dark", "Latitude", "Longitude" })
+            Field(name).TextChanged += delegate { Preview(); };
+        foreach (string name in new[] { "Enable", "Apps", "SystemBar", "Battery", "Defer" })
+            Check(name).Click += delegate { Preview(); };
+        Find<RadioButton>("Solar").Checked += delegate { Preview(); };
+        Find<RadioButton>("Fixed").Checked += delegate { Preview(); };
+        Find<Button>("Toggle").Click += delegate { Toggle(); };
+        Find<Button>("Pause").Click += delegate {
+            try {
+                if (!Installed()) return;
+                var next = plan.Copy();
+                var now = DateTime.UtcNow;
+                next.PauseUntilUtc = plan.PauseUntilUtc > now.Ticks ? 0 : now.AddHours(1).Ticks;
+                Save(next);
+                Refresh();
+            } catch (Exception ex) { Report(ex); }
+        };
+        Find<Button>("Save").Click += delegate {
+            try {
+                if (!Installed()) return;
+                Save(ReadFields());
+                if (Refresh()) window.Close();
+            } catch (Exception ex) { Report(ex); }
+        };
+        Find<Button>("Restore").Click += delegate {
+            try {
+                if (!Installed()) return;
+                var next = plan.Copy();
+                next.Enabled = false;
+                next.PauseUntilUtc = 0;
+                Save(next);
+                Check("Enable").IsChecked = false;
+                Restore();
+                Preview();
+                Refresh();
+            } catch (Exception ex) { Report(ex); }
+        };
+        Find<Button>("Cancel").Click += delegate { window.Close(); };
+        window.Closed += delegate { window = null; };
+        Preview();
+        Refresh();
+        if (window != null) { window.Show(); window.Activate(); }
+    }
+
+    static readonly string Layout = @"
+<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+        xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+        Title='Auto Dark Mode' WindowStartupLocation='CenterScreen' ResizeMode='CanMinimize'
+        Width='464' SizeToContent='Height' Background='{DynamicResource Page}' Foreground='{DynamicResource Ink}'
+        FontFamily='Segoe UI' FontSize='14' UseLayoutRounding='True'>
+  <Window.Resources>
+    <Style TargetType='Button'>
+      <Setter Property='Padding' Value='14,7'/><Setter Property='Background' Value='{DynamicResource Card}'/>
+      <Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='BorderBrush' Value='{DynamicResource Stroke}'/>
+      <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='Button'>
+        <Border x:Name='B' CornerRadius='7' Padding='{TemplateBinding Padding}' BorderThickness='1'
+                Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}'>
+          <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='B' Property='BorderBrush' Value='#395FCD'/></Trigger>
+          <Trigger Property='IsPressed' Value='True'><Setter TargetName='B' Property='Opacity' Value='0.7'/></Trigger>
+          <Trigger Property='IsEnabled' Value='False'><Setter TargetName='B' Property='Opacity' Value='0.45'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType='RadioButton'>
+      <Setter Property='Foreground' Value='{DynamicResource Muted}'/>
+      <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='RadioButton'>
+        <Border x:Name='Tab' Background='Transparent' CornerRadius='6' Padding='4,6'>
+          <ContentPresenter HorizontalAlignment='Center'/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Tab' Property='Background' Value='{DynamicResource Stroke}'/></Trigger>
+          <Trigger Property='IsChecked' Value='True'><Setter TargetName='Tab' Property='Background' Value='{DynamicResource Card}'/>
+            <Setter Property='FontWeight' Value='SemiBold'/><Setter Property='Foreground' Value='{DynamicResource Accent}'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType='TextBox'>
+      <Setter Property='FontSize' Value='17'/><Setter Property='Padding' Value='9,5'/>
+      <Setter Property='Background' Value='{DynamicResource Card}'/><Setter Property='CaretBrush' Value='{DynamicResource Ink}'/>
+      <Setter Property='BorderBrush' Value='{DynamicResource Stroke}'/><Setter Property='VerticalContentAlignment' Value='Center'/>
+      <Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='Margin' Value='0,4,0,0'/>
+    </Style>
+    <Style TargetType='CheckBox'><Setter Property='VerticalContentAlignment' Value='Center'/>
+      <Setter Property='Foreground' Value='{DynamicResource Ink}'/><Setter Property='Padding' Value='5,0,0,0'/></Style>
+  </Window.Resources>
+  <ScrollViewer Background='{DynamicResource Page}' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
+    <StackPanel Margin='20,18,20,20'>
+      <Grid Height='108'>
+        <Grid.Clip><RectangleGeometry Rect='0,0,440,108' RadiusX='12' RadiusY='12'/></Grid.Clip>
+        <Border CornerRadius='12' ClipToBounds='True'>
+          <Grid Width='408' HorizontalAlignment='Left'>
+            <Grid.Clip><RectangleGeometry Rect='0,0,408,108' RadiusX='12' RadiusY='12'/></Grid.Clip>
+            <Canvas x:Name='Day'>
+              <Canvas.Background><LinearGradientBrush StartPoint='0,0' EndPoint='1,0.35'>
+                <GradientStop Color='#253D78' Offset='0'/><GradientStop Color='#517AB5' Offset='0.62'/><GradientStop Color='#FFC48B' Offset='1'/>
+              </LinearGradientBrush></Canvas.Background>
+              <Ellipse Canvas.Left='292' Canvas.Top='-5' Width='103' Height='103' Fill='#23FFF4CE'/>
+              <Ellipse Canvas.Left='307' Canvas.Top='10' Width='73' Height='73' Fill='#35FFF4CE'/>
+              <Ellipse Canvas.Left='319' Canvas.Top='22' Width='49' Height='49' Fill='#FFF1C0'/>
+              <Path Fill='#B3FBE9D4' Data='M249,35 Q255,29 263,32 Q270,20 279,32 Q288,30 293,35Z M363,52 Q371,44 380,48 Q390,37 400,52Z'/>
+            </Canvas>
+            <Canvas x:Name='Night' Background='#192854'>
+              <Path Fill='#FFF0CA' Data='M352,19 A24,24 0 1 0 372,55 A26,26 0 0 1 352,19Z'/>
+              <Path Fill='#C5D9FF' Data='M263,24 l1,4 4,1 -4,1 -1,4 -1,-4 -4,-1 4,-1Z M303,45 l1,3 3,1 -3,1 -1,3 -1,-3 -3,-1 3,-1Z M380,19 l1,3 3,1 -3,1 -1,3 -1,-3 -3,-1 3,-1Z'/>
+              <Path Stroke='#C0CDFF' StrokeThickness='2' Data='M222,24h2 M285,15h2 M306,32h2 M238,46h2 M387,42h2 M321,16h2 M278,60h2'/>
+            </Canvas>
+            <Path Fill='#738CC1' Data='M146,108 L235,63 254,72 281,53 338,78 377,60 408,68 V108Z'/>
+            <Path Fill='#405D99' Data='M178,108 L227,88 242,91 308,64 349,81 408,55 V108Z'/>
+            <Path Fill='#263D76' Data='M172,108 Q234,64 302,94 Q349,81 407,73 L408,108Z'/>
+            <Path Fill='#152B56' Data='M225,108 L362,89 370,89 378,96 408,76 V108Z M382,91 l-10,0 7,-10 -5,0 8,-14 8,14 -5,0 7,10Z M356,98 l-8,0 6,-9 -4,0 6,-11 6,11 -4,0 6,9Z'/>
+          </Grid>
+        </Border>
+        <StackPanel VerticalAlignment='Center' Margin='20,0,0,0'>
+          <TextBlock x:Name='Current' FontSize='24' FontWeight='SemiBold' Foreground='White'/>
+          <TextBlock x:Name='Status' Margin='0,4,0,0' Foreground='#E4EDFF'/>
+        </StackPanel>
+      </Grid>
+      <UniformGrid Columns='2' Margin='0,10,0,16'>
+        <Button x:Name='Toggle' Content='" + T("Switch now", "Jetzt wechseln") + @"' Margin='0,0,5,0' ToolTip='" + T("Ctrl + Alt + Shift + D", "Strg + Alt + Umschalt + D") + @"'/>
+        <Button x:Name='Pause' Margin='5,0,0,0'/>
+      </UniformGrid>
+      <Border CornerRadius='12' Background='{DynamicResource Card}' BorderBrush='{DynamicResource Stroke}' BorderThickness='1' Padding='16,14'>
+        <StackPanel>
+          <CheckBox x:Name='Enable' Content='" + T("Switch automatically", "Automatisch wechseln") + @"' FontSize='16' FontWeight='SemiBold'/>
+          <Border Background='{DynamicResource Inset}' CornerRadius='8' Padding='3' Margin='0,13,0,12'>
+            <UniformGrid Columns='2'>
+              <RadioButton x:Name='Fixed' Content='" + T("Fixed times", "Feste Zeiten") + @"'/>
+              <RadioButton x:Name='Solar' Content='" + T("Sunrise and sunset", "Sonnenstand") + @"'/>
+            </UniformGrid>
+          </Border>
+          <UniformGrid x:Name='Times' Columns='2'>
+            <StackPanel Margin='0,0,6,0'><TextBlock Text='" + T("Light at", "Hell ab") + @"'/><TextBox x:Name='Light' MaxLength='5'/></StackPanel>
+            <StackPanel Margin='6,0,0,0'><TextBlock Text='" + T("Dark at", "Dunkel ab") + @"'/><TextBox x:Name='Dark' MaxLength='5'/></StackPanel>
+          </UniformGrid>
+          <UniformGrid x:Name='Location' Columns='2'>
+            <StackPanel Margin='0,0,6,0'><TextBlock Text='" + T("Latitude", "Breitengrad") + @"'/><TextBox x:Name='Latitude' ToolTip='" + T("Positive north, negative south", "Nord positiv, Süd negativ") + @"'/></StackPanel>
+            <StackPanel Margin='6,0,0,0'><TextBlock Text='" + T("Longitude", "Längengrad") + @"'/><TextBox x:Name='Longitude' ToolTip='" + T("Positive east, negative west", "Ost positiv, West negativ") + @"'/></StackPanel>
+          </UniformGrid>
+          <TextBlock x:Name='Hint' FontSize='13' TextWrapping='Wrap' Foreground='{DynamicResource Muted}' Margin='0,9,0,0'/>
+          <Border Height='1' Background='{DynamicResource Stroke}' Margin='0,14'/>
+          <UniformGrid Columns='2'>
+            <CheckBox x:Name='Apps' Content='Apps'/><CheckBox x:Name='SystemBar' Content='Windows'/>
+          </UniformGrid>
+          <CheckBox x:Name='Defer' Margin='0,11,0,0' Content='" + T("Wait during full screen and presentations", "Bei Vollbild und Präsentationen warten") + @"'/>
+          <CheckBox x:Name='Battery' Margin='0,11,0,2' Content='" + T("Always use dark mode on battery", "Im Akkubetrieb immer dunkel") + @"'/>
+        </StackPanel>
+      </Border>
+      <TextBlock FontSize='12' TextWrapping='Wrap' Foreground='{DynamicResource Muted}' Margin='2,12,2,0'
+                 Text='" + T("Click the tray icon to switch, right-click for settings. Ctrl + click to pin the icon in WinRust.", "Taskleiste: Klick zum Wechseln, Rechtsklick für Einstellungen. Mit Strg + Klick im Infobereich anheften.") + @"'/>
+      <Grid Margin='0,14,0,0'>
+        <Button x:Name='Restore' Content='" + T("Restore", "Wiederherstellen") + @"' HorizontalAlignment='Left' Padding='10,7'
+                ToolTip='" + T("Turn off the schedule and restore the original themes", "Automatik ausschalten und ursprüngliche Designs wiederherstellen") + @"'/>
+        <StackPanel Orientation='Horizontal' HorizontalAlignment='Right'>
+          <Button x:Name='Cancel' IsCancel='True' Content='" + T("Cancel", "Abbrechen") + @"' Margin='0,0,9,0'/>
+          <Button x:Name='Save' IsDefault='True' Foreground='White' Background='#345ECB' BorderBrush='#345ECB'
+                  FontWeight='SemiBold' Content='" + T("Save", "Speichern") + @"' Padding='24,7'/>
+        </StackPanel>
+      </Grid>
+    </StackPanel>
+  </ScrollViewer>
+</Window>";
+}
